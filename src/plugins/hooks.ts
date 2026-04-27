@@ -823,10 +823,6 @@ export function createHookRunner(
     return runVoidHook("message_sent", event, ctx);
   }
 
-  // =========================================================================
-  // Lifecycle Gate Hooks
-  // =========================================================================
-
   /**
    * Run before_agent_run gate hook.
    * Fires after session resolution and workspace preparation, before model inference.
