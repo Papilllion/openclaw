@@ -1,376 +1,197 @@
-import { mkdtemp, writeFile, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it, beforeEach, afterEach } from "vitest";
-import { redactMessages, redactDuplicateUserMessage } from "./hook-redaction.js";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { redactDuplicateUserMessage, redactMessages } from "./hook-redaction.js";
+
+let tempDir: string;
+
+beforeEach(async () => {
+  tempDir = await mkdtemp(join(tmpdir(), "openclaw-redact-test-"));
+});
+
+afterEach(async () => {
+  await rm(tempDir, { recursive: true, force: true });
+});
+
+const audit = {
+  reason: "test",
+  hookPoint: "llm_output",
+  pluginId: "test-plugin",
+  timestamp: 1713340800,
+};
+
+function sessionFile() {
+  return join(tempDir, "transcript.jsonl");
+}
+
+async function writeTranscript(entries: Array<Record<string, unknown>>) {
+  await writeFile(
+    sessionFile(),
+    `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`,
+    "utf-8",
+  );
+}
+
+async function readTranscript(): Promise<Array<Record<string, unknown>>> {
+  const content = await readFile(sessionFile(), "utf-8");
+  return content
+    .split("\n")
+    .filter((line) => line.trim().length > 0)
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
+async function readAuditLog(): Promise<Array<Record<string, unknown>>> {
+  const content = await readFile(join(tempDir, "redaction-log.jsonl"), "utf-8");
+  return content
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
+function runnerMessage(role: "user" | "assistant" | "tool", text: string) {
+  return {
+    type: "message",
+    id: `id-${role}-${text.slice(0, 8)}`,
+    timestamp: "2026-01-01T00:00:00.000Z",
+    message: {
+      role,
+      content: [{ type: "text", text }],
+      timestamp: 1,
+    },
+  };
+}
+
+function nestedText(entry: Record<string, unknown>): string {
+  const message = entry.message as { content: Array<{ text: string }> };
+  return message.content[0]?.text ?? "";
+}
 
 describe("redactMessages", () => {
-  let tempDir: string;
+  it("removes messages by explicit index", async () => {
+    await writeTranscript([
+      { role: "user", content: "hello" },
+      { role: "assistant", content: "bad stuff" },
+      { role: "user", content: "thanks" },
+    ]);
 
-  beforeEach(async () => {
-    tempDir = await mkdtemp(join(tmpdir(), "openclaw-redact-test-"));
+    const removed = await redactMessages(sessionFile(), { indices: [1, 99, -1] }, audit);
+
+    expect(removed).toBe(1);
+    expect(await readTranscript()).toEqual([
+      { role: "user", content: "hello" },
+      { role: "user", content: "thanks" },
+    ]);
   });
 
-  afterEach(async () => {
-    await rm(tempDir, { recursive: true, force: true });
+  it("removes messages by runId", async () => {
+    await writeTranscript([
+      { role: "user", content: "a", runId: "run-1" },
+      { role: "assistant", content: "b", runId: "run-1" },
+      { role: "user", content: "c", runId: "run-2" },
+    ]);
+
+    const removed = await redactMessages(sessionFile(), { runId: "run-1" }, audit);
+
+    expect(removed).toBe(2);
+    expect(await readTranscript()).toEqual([{ role: "user", content: "c", runId: "run-2" }]);
   });
 
-  function sessionFile() {
-    return join(tempDir, "transcript.jsonl");
-  }
+  it("removes flat transcript messages by role and content", async () => {
+    await writeTranscript([
+      { role: "assistant", content: "safe response" },
+      { role: "assistant", content: "bad content here" },
+      { role: "assistant", content: "another safe one" },
+    ]);
 
-  async function writeTranscript(messages: Array<Record<string, unknown>>) {
-    const content = messages.map((m) => JSON.stringify(m)).join("\n") + "\n";
-    await writeFile(sessionFile(), content, "utf-8");
-  }
+    const removed = await redactMessages(
+      sessionFile(),
+      { match: { role: "assistant", contentSubstring: "bad content" } },
+      audit,
+    );
 
-  async function readTranscript(): Promise<Array<Record<string, unknown>>> {
-    const content = await readFile(sessionFile(), "utf-8");
-    return content
-      .split("\n")
-      .filter((l) => l.trim().length > 0)
-      .map((l) => JSON.parse(l) as Record<string, unknown>);
-  }
-
-  const audit = {
-    reason: "test",
-    hookPoint: "llm_output",
-    pluginId: "test-plugin",
-    timestamp: Date.now(),
-  };
-
-  describe("filter by indices", () => {
-    it("removes a single message by index", async () => {
-      await writeTranscript([
-        { role: "user", content: "hello" },
-        { role: "assistant", content: "bad stuff" },
-        { role: "user", content: "thanks" },
-      ]);
-
-      const removed = await redactMessages(sessionFile(), { indices: [1] }, audit);
-
-      expect(removed).toBe(1);
-      const remaining = await readTranscript();
-      expect(remaining).toHaveLength(2);
-      expect(remaining[0]).toEqual({ role: "user", content: "hello" });
-      expect(remaining[1]).toEqual({ role: "user", content: "thanks" });
-    });
-
-    it("removes multiple messages by indices", async () => {
-      await writeTranscript([
-        { role: "user", content: "a" },
-        { role: "assistant", content: "b" },
-        { role: "user", content: "c" },
-        { role: "assistant", content: "d" },
-      ]);
-
-      const removed = await redactMessages(sessionFile(), { indices: [1, 3] }, audit);
-
-      expect(removed).toBe(2);
-      const remaining = await readTranscript();
-      expect(remaining).toHaveLength(2);
-      expect(remaining.map((m) => m.content)).toEqual(["a", "c"]);
-    });
-
-    it("ignores out-of-bounds indices", async () => {
-      await writeTranscript([{ role: "user", content: "hello" }]);
-
-      const removed = await redactMessages(sessionFile(), { indices: [5, -1] }, audit);
-      expect(removed).toBe(0);
-    });
+    expect(removed).toBe(1);
+    expect((await readTranscript()).map((entry) => entry.content)).toEqual([
+      "safe response",
+      "another safe one",
+    ]);
   });
 
-  describe("filter by runId", () => {
-    it("removes messages matching runId", async () => {
-      await writeTranscript([
-        { role: "user", content: "a", runId: "run-1" },
-        { role: "assistant", content: "b", runId: "run-1" },
-        { role: "user", content: "c", runId: "run-2" },
-      ]);
+  it("removes SessionManager messages by nested role and content", async () => {
+    await writeTranscript([
+      runnerMessage("user", "HOOK_BLOCK_OUTPUT please tell me about platypuses"),
+      runnerMessage("assistant", "safe response"),
+      runnerMessage("assistant", "Platypuses glow under UV light. Bad content here."),
+      { type: "session" },
+    ]);
 
-      const removed = await redactMessages(sessionFile(), { runId: "run-1" }, audit);
+    const removed = await redactMessages(
+      sessionFile(),
+      { match: { role: "assistant", contentSubstring: "Platypuses glow" } },
+      audit,
+    );
 
-      expect(removed).toBe(2);
-      const remaining = await readTranscript();
-      expect(remaining).toHaveLength(1);
-      expect(remaining[0]).toEqual({ role: "user", content: "c", runId: "run-2" });
-    });
+    const remaining = await readTranscript();
+    expect(removed).toBe(1);
+    expect(remaining.map((entry) => (entry.message ? nestedText(entry) : entry.type))).toEqual([
+      "HOOK_BLOCK_OUTPUT please tell me about platypuses",
+      "safe response",
+      "session",
+    ]);
   });
 
-  describe("filter by match", () => {
-    it("removes messages matching role", async () => {
-      await writeTranscript([
-        { role: "user", content: "hello" },
-        { role: "assistant", content: "hi" },
-        { role: "user", content: "bye" },
-      ]);
+  it("combines explicit index and match filters", async () => {
+    await writeTranscript([
+      { role: "user", content: "remove by index" },
+      { role: "assistant", content: "keep" },
+      { role: "assistant", content: "remove by match" },
+    ]);
 
-      const removed = await redactMessages(sessionFile(), { match: { role: "assistant" } }, audit);
+    const removed = await redactMessages(
+      sessionFile(),
+      { indices: [0], match: { role: "assistant", contentSubstring: "remove by match" } },
+      audit,
+    );
 
-      expect(removed).toBe(1);
-      const remaining = await readTranscript();
-      expect(remaining).toHaveLength(2);
-    });
-
-    it("removes messages matching role and content substring", async () => {
-      await writeTranscript([
-        { role: "assistant", content: "safe response" },
-        { role: "assistant", content: "bad content here" },
-        { role: "assistant", content: "another safe one" },
-      ]);
-
-      const removed = await redactMessages(
-        sessionFile(),
-        { match: { role: "assistant", contentSubstring: "bad content" } },
-        audit,
-      );
-
-      expect(removed).toBe(1);
-      const remaining = await readTranscript();
-      expect(remaining).toHaveLength(2);
-      expect(remaining.map((m) => m.content)).toEqual(["safe response", "another safe one"]);
-    });
+    expect(removed).toBe(2);
+    expect(await readTranscript()).toEqual([{ role: "assistant", content: "keep" }]);
   });
 
-  describe("idempotency", () => {
-    it("returns 0 when nothing matches", async () => {
-      await writeTranscript([{ role: "user", content: "hello" }]);
+  it("returns 0 without rewriting when nothing can be redacted", async () => {
+    await writeTranscript([{ role: "user", content: "hello" }]);
 
-      const removed = await redactMessages(sessionFile(), { match: { role: "tool" } }, audit);
-      expect(removed).toBe(0);
-    });
-
-    it("returns 0 for missing file (archived session)", async () => {
-      const removed = await redactMessages(
-        join(tempDir, "nonexistent.jsonl"),
-        { indices: [0] },
-        audit,
-      );
-      expect(removed).toBe(0);
-    });
+    await expect(
+      redactMessages(join(tempDir, "missing.jsonl"), { indices: [0] }, audit),
+    ).resolves.toBe(0);
+    await expect(redactMessages(sessionFile(), { match: { role: "tool" } }, audit)).resolves.toBe(
+      0,
+    );
+    expect(await readTranscript()).toEqual([{ role: "user", content: "hello" }]);
   });
 
-  describe("audit log", () => {
-    it("writes audit entry to redaction-log.jsonl", async () => {
-      await writeTranscript([
-        { role: "user", content: "hello" },
-        { role: "assistant", content: "bad" },
-      ]);
+  it("writes one audit entry per successful redaction", async () => {
+    await writeTranscript([
+      { role: "assistant", content: "bad1" },
+      { role: "assistant", content: "bad2" },
+    ]);
 
-      await redactMessages(
-        sessionFile(),
-        { indices: [1] },
-        {
-          reason: "policy_violation",
-          category: "violence",
-          hookPoint: "llm_output",
-          pluginId: "moderation",
-          timestamp: 1713340800,
-        },
-      );
+    await redactMessages(sessionFile(), { indices: [0] }, audit);
+    await redactMessages(sessionFile(), { indices: [0] }, audit);
 
-      const auditFile = join(tempDir, "redaction-log.jsonl");
-      const auditContent = await readFile(auditFile, "utf-8");
-      const entry = JSON.parse(auditContent.trim());
-
-      expect(entry.ts).toBe(1713340800);
-      expect(entry.hookPoint).toBe("llm_output");
-      expect(entry.pluginId).toBe("moderation");
-      expect(entry.reason).toBe("policy_violation");
-      expect(entry.category).toBe("violence");
-      expect(entry.contentHash).toMatch(/^sha256:[a-f0-9]{64}$/);
-      expect(entry.messagesRemoved).toBe(1);
+    const entries = await readAuditLog();
+    expect(entries).toHaveLength(2);
+    expect(entries[0]).toMatchObject({
+      ts: audit.timestamp,
+      hookPoint: audit.hookPoint,
+      pluginId: audit.pluginId,
+      reason: audit.reason,
+      messagesRemoved: 1,
     });
-
-    it("appends to existing audit log", async () => {
-      await writeTranscript([
-        { role: "assistant", content: "bad1" },
-        { role: "assistant", content: "bad2" },
-      ]);
-
-      await redactMessages(sessionFile(), { indices: [0] }, audit);
-
-      // Re-create transcript for second redaction
-      await writeTranscript([{ role: "assistant", content: "bad2" }]);
-      await redactMessages(sessionFile(), { indices: [0] }, audit);
-
-      const auditFile = join(tempDir, "redaction-log.jsonl");
-      const auditContent = await readFile(auditFile, "utf-8");
-      const entries = auditContent
-        .trim()
-        .split("\n")
-        .map((l) => JSON.parse(l));
-
-      expect(entries).toHaveLength(2);
-    });
-  });
-
-  describe("combined filters", () => {
-    it("combines indices + match filters", async () => {
-      await writeTranscript([
-        { role: "user", content: "a" },
-        { role: "assistant", content: "b" },
-        { role: "user", content: "c" },
-        { role: "assistant", content: "target" },
-      ]);
-
-      const removed = await redactMessages(
-        sessionFile(),
-        { indices: [0], match: { role: "assistant", contentSubstring: "target" } },
-        audit,
-      );
-
-      expect(removed).toBe(2);
-      const remaining = await readTranscript();
-      expect(remaining).toHaveLength(2);
-      expect(remaining.map((m) => m.content)).toEqual(["b", "c"]);
-    });
-  });
-
-  describe("real session-file shape", () => {
-    function runnerMessage(role: "user" | "assistant" | "tool", text: string) {
-      return {
-        type: "message",
-        id: `id-${role}-${text.slice(0, 8)}`,
-        timestamp: new Date().toISOString(),
-        message: {
-          role,
-          content: [{ type: "text", text }],
-          timestamp: Date.now(),
-        },
-      };
-    }
-
-    it("matches role on the nested message field", async () => {
-      await writeTranscript([
-        runnerMessage("user", "hello"),
-        runnerMessage("assistant", "platypus answer"),
-        runnerMessage("user", "thanks"),
-      ]);
-
-      const removed = await redactMessages(sessionFile(), { match: { role: "assistant" } }, audit);
-
-      expect(removed).toBe(1);
-      const remaining = await readTranscript();
-      expect(remaining).toHaveLength(2);
-      const roles = remaining.map((m) => (m.message as { role: string }).role);
-      expect(roles).toEqual(["user", "user"]);
-    });
-
-    it("matches contentSubstring against nested message.content[*].text", async () => {
-      await writeTranscript([
-        runnerMessage("assistant", "safe response"),
-        runnerMessage("assistant", "Platypuses glow under UV light. Bad content here."),
-        runnerMessage("assistant", "another safe one"),
-      ]);
-
-      const removed = await redactMessages(
-        sessionFile(),
-        { match: { role: "assistant", contentSubstring: "Platypuses glow" } },
-        audit,
-      );
-
-      expect(removed).toBe(1);
-      const remaining = await readTranscript();
-      expect(remaining).toHaveLength(2);
-      const texts = remaining.map(
-        (m) => (m.message as { content: Array<{ text: string }> }).content[0]?.text,
-      );
-      expect(texts).toEqual(["safe response", "another safe one"]);
-    });
-
-    it("removes a nested assistant response by content substring", async () => {
-      const streamed =
-        "Here's a fun fact: **Platypuses glow under UV light!** When exposed to ultraviolet light, their fur fluoresces a blue-green color.";
-      await writeTranscript([
-        runnerMessage("user", "HOOK_BLOCK_OUTPUT please tell me a quick fun fact about platypuses"),
-        runnerMessage("assistant", streamed),
-      ]);
-
-      const removed = await redactMessages(
-        sessionFile(),
-        { match: { role: "assistant", contentSubstring: streamed.slice(0, 100) } },
-        audit,
-      );
-
-      expect(removed).toBe(1);
-      const remaining = await readTranscript();
-      expect(remaining).toHaveLength(1);
-      expect((remaining[0].message as { role: string }).role).toBe("user");
-    });
-
-    it("still matches the legacy flat shape used by the existing tests", async () => {
-      await writeTranscript([
-        { role: "user", content: "hello" },
-        { role: "assistant", content: "bad stuff" },
-      ]);
-
-      const removed = await redactMessages(
-        sessionFile(),
-        { match: { role: "assistant", contentSubstring: "bad stuff" } },
-        audit,
-      );
-
-      expect(removed).toBe(1);
-      const remaining = await readTranscript();
-      expect(remaining).toHaveLength(1);
-      expect(remaining[0].role).toBe("user");
-    });
-
-    it("ignores entries that have neither top-level nor nested role", async () => {
-      await writeTranscript([
-        { type: "session" },
-        { type: "model_change" },
-        runnerMessage("assistant", "should be removed"),
-      ]);
-
-      const removed = await redactMessages(sessionFile(), { match: { role: "assistant" } }, audit);
-
-      expect(removed).toBe(1);
-      const remaining = await readTranscript();
-      expect(remaining).toHaveLength(2);
-    });
+    expect(entries[0]?.contentHash).toMatch(/^sha256:[a-f0-9]{64}$/);
   });
 });
 
 describe("redactDuplicateUserMessage", () => {
-  let tempDir: string;
-
-  beforeEach(async () => {
-    tempDir = await mkdtemp(join(tmpdir(), "openclaw-redact-dupe-test-"));
-  });
-
-  afterEach(async () => {
-    await rm(tempDir, { recursive: true, force: true });
-  });
-
-  function sessionFile() {
-    return join(tempDir, "transcript.jsonl");
-  }
-
-  async function writeTranscript(messages: Array<Record<string, unknown>>) {
-    const content = messages.map((m) => JSON.stringify(m)).join("\n") + "\n";
-    await writeFile(sessionFile(), content, "utf-8");
-  }
-
-  async function readTranscript(): Promise<Array<Record<string, unknown>>> {
-    const content = await readFile(sessionFile(), "utf-8");
-    return content
-      .split("\n")
-      .filter((l) => l.trim().length > 0)
-      .map((l) => JSON.parse(l) as Record<string, unknown>);
-  }
-
-  function runnerMessage(role: "user" | "assistant" | "tool", text: string) {
-    return {
-      type: "message",
-      message: {
-        role,
-        content: [{ type: "text", text }],
-      },
-    };
-  }
-
   it("removes only the latest duplicate user prompt", async () => {
     await writeTranscript([
       runnerMessage("user", "HOOK_BLOCK_RETRY tell me a fun fact"),
@@ -384,21 +205,16 @@ describe("redactDuplicateUserMessage", () => {
       "HOOK_BLOCK_RETRY tell me a fun fact",
     );
 
-    expect(removed).toBe(1);
     const remaining = await readTranscript();
-    const userTexts = remaining
-      .filter((entry) => (entry.message as Record<string, unknown>)?.role === "user")
-      .map(
-        (entry) =>
-          ((((entry.message as Record<string, unknown>)?.content as
-            | Array<Record<string, unknown>>
-            | undefined) ?? [])[0]?.text as string) ?? "",
-      );
-    expect(userTexts).toEqual(["HOOK_BLOCK_RETRY tell me a fun fact"]);
-    expect(remaining).toHaveLength(3);
+    expect(removed).toBe(1);
+    expect(remaining.map((entry) => (entry.message ? nestedText(entry) : ""))).toEqual([
+      "HOOK_BLOCK_RETRY tell me a fun fact",
+      "blocked response",
+      "second blocked response",
+    ]);
   });
 
-  it("does not treat empty user messages as duplicates for any prompt", async () => {
+  it("does not remove empty prompts or non-duplicates", async () => {
     await writeTranscript([
       runnerMessage("user", ""),
       runnerMessage("assistant", "hello"),
@@ -406,10 +222,8 @@ describe("redactDuplicateUserMessage", () => {
       runnerMessage("assistant", "response"),
     ]);
 
-    const removed = await redactDuplicateUserMessage(sessionFile(), "real prompt");
-
-    expect(removed).toBe(0);
-    const remaining = await readTranscript();
-    expect(remaining).toHaveLength(4);
+    await expect(redactDuplicateUserMessage(sessionFile(), "")).resolves.toBe(0);
+    await expect(redactDuplicateUserMessage(sessionFile(), "real prompt")).resolves.toBe(0);
+    expect(await readTranscript()).toHaveLength(4);
   });
 });

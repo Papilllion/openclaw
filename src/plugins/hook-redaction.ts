@@ -1,8 +1,8 @@
 /** Internal transcript redaction helpers used by message-end hook retries. */
 
-import { createHash } from "node:crypto";
-import { readFile, writeFile, rename, appendFile, mkdir } from "node:fs/promises";
-import { join, dirname } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { appendFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import type { RedactionAuditEntry } from "./hook-decision-types.js";
 
 export type RedactMessageFilter = {
@@ -22,133 +22,112 @@ export type RedactMessageAuditInput = {
   timestamp: number;
 };
 
-function extractMessageText(value: unknown): string {
-  if (!value || typeof value !== "object") {
-    return "";
-  }
-  const obj = value as Record<string, unknown>;
-  if (typeof obj["content"] === "string") {
-    return obj["content"];
-  }
-  if (Array.isArray(obj["content"])) {
-    return obj["content"]
-      .map((block) => {
-        if (
-          block &&
-          typeof block === "object" &&
-          typeof (block as Record<string, unknown>)["text"] === "string"
-        ) {
-          return (block as Record<string, unknown>)["text"] as string;
-        }
-        return "";
-      })
-      .join("");
-  }
-  if (typeof obj["text"] === "string") {
-    return obj["text"];
-  }
-  return "";
+type TranscriptEntry = {
+  raw: string;
+  parsed: Record<string, unknown>;
+  index: number;
+  message: Record<string, unknown>;
+  role?: string;
+  text: string;
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-export async function redactMessages(
-  sessionFile: string,
-  filter: RedactMessageFilter,
-  audit: RedactMessageAuditInput,
-): Promise<number> {
-  let rawContent: string;
-  try {
-    rawContent = await readFile(sessionFile, "utf-8");
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-      return 0;
-    }
-    throw err;
+function extractMessageText(value: Record<string, unknown>): string {
+  if (typeof value.content === "string") {
+    return value.content;
   }
+  if (Array.isArray(value.content)) {
+    return value.content
+      .map((block) => (isRecord(block) && typeof block.text === "string" ? block.text : ""))
+      .join("");
+  }
+  return typeof value.text === "string" ? value.text : "";
+}
 
+function parseTranscriptEntries(rawContent: string): TranscriptEntry[] {
   const lines = rawContent.split("\n").filter((line) => line.trim().length > 0);
-  const entries: Array<{ raw: string; parsed: Record<string, unknown>; index: number }> = [];
-  for (let i = 0; i < lines.length; i++) {
+  return lines.map((raw, index) => {
+    let parsed: Record<string, unknown> = {};
     try {
-      entries.push({
-        raw: lines[i],
-        parsed: JSON.parse(lines[i]) as Record<string, unknown>,
-        index: i,
-      });
+      const value: unknown = JSON.parse(raw);
+      parsed = isRecord(value) ? value : {};
     } catch {
-      entries.push({ raw: lines[i], parsed: {}, index: i });
+      // Keep malformed lines in place unless removed by explicit index.
+    }
+
+    const message = isRecord(parsed.message) ? parsed.message : parsed;
+    const role = typeof message.role === "string" ? message.role : undefined;
+    return {
+      raw,
+      parsed,
+      index,
+      message,
+      role,
+      text: extractMessageText(message),
+    };
+  });
+}
+
+function shouldRemoveEntry(params: {
+  entry: TranscriptEntry;
+  filter: RedactMessageFilter;
+  explicitIndices: Set<number>;
+}): boolean {
+  const { entry, filter, explicitIndices } = params;
+  if (explicitIndices.has(entry.index)) {
+    return true;
+  }
+  if (filter.runId && entry.parsed.runId === filter.runId) {
+    return true;
+  }
+  if (!filter.match || entry.role !== filter.match.role) {
+    return false;
+  }
+  return !filter.match.contentSubstring || entry.text.includes(filter.match.contentSubstring);
+}
+
+function buildExplicitIndexSet(indices: number[] | undefined, entryCount: number): Set<number> {
+  const result = new Set<number>();
+  for (const index of indices ?? []) {
+    if (Number.isInteger(index) && index >= 0 && index < entryCount) {
+      result.add(index);
+    }
+  }
+  return result;
+}
+
+function splitRedactedEntries(
+  entries: TranscriptEntry[],
+  filter: RedactMessageFilter,
+): { keptLines: string[]; removedLines: string[] } {
+  const explicitIndices = buildExplicitIndexSet(filter.indices, entries.length);
+  const keptLines: string[] = [];
+  const removedLines: string[] = [];
+
+  for (const entry of entries) {
+    if (shouldRemoveEntry({ entry, filter, explicitIndices })) {
+      removedLines.push(entry.raw);
+    } else {
+      keptLines.push(entry.raw);
     }
   }
 
-  const indicesToRemove = new Set<number>();
+  return { keptLines, removedLines };
+}
 
-  if (filter.indices) {
-    for (const idx of filter.indices) {
-      if (idx >= 0 && idx < entries.length) {
-        indicesToRemove.add(idx);
-      }
-    }
-  }
-
-  if (filter.runId) {
-    for (const entry of entries) {
-      if (entry.parsed.runId === filter.runId) {
-        indicesToRemove.add(entry.index);
-      }
-    }
-  }
-
-  if (filter.match) {
-    for (const entry of entries) {
-      const nestedMessage =
-        entry.parsed["message"] && typeof entry.parsed["message"] === "object"
-          ? (entry.parsed["message"] as Record<string, unknown>)
-          : undefined;
-      const role =
-        typeof nestedMessage?.["role"] === "string"
-          ? nestedMessage["role"]
-          : typeof entry.parsed.role === "string"
-            ? entry.parsed.role
-            : undefined;
-      if (role !== filter.match.role) {
-        continue;
-      }
-      if (filter.match.contentSubstring) {
-        const text = extractMessageText(nestedMessage ?? entry.parsed);
-        if (!text.includes(filter.match.contentSubstring)) {
-          continue;
-        }
-      }
-      indicesToRemove.add(entry.index);
-    }
-  }
-
-  if (indicesToRemove.size === 0) {
-    return 0;
-  }
-
-  const removedContentParts: string[] = [];
-  for (const idx of indicesToRemove) {
-    const entry = entries[idx];
-    if (entry) {
-      removedContentParts.push(entry.raw);
-    }
-  }
-  const contentHash = createHash("sha256").update(removedContentParts.join("\n")).digest("hex");
-
-  const keptLines = entries
-    .filter((entry) => !indicesToRemove.has(entry.index))
-    .map((entry) => entry.raw);
-
-  const tempFile = `${sessionFile}.redact-tmp-${Date.now()}`;
-  const newContent = keptLines.length > 0 ? keptLines.join("\n") + "\n" : "";
+async function rewriteTranscriptFile(sessionFile: string, keptLines: string[]): Promise<void> {
+  const tempFile = `${sessionFile}.redact-tmp-${process.pid}-${Date.now()}-${randomUUID()}`;
+  const newContent = keptLines.length > 0 ? `${keptLines.join("\n")}\n` : "";
 
   let lastError: unknown;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       await writeFile(tempFile, newContent, "utf-8");
       await rename(tempFile, sessionFile);
-      lastError = undefined;
-      break;
+      return;
     } catch (err) {
       lastError = err;
       const delay = 100 * 2 ** attempt;
@@ -156,102 +135,117 @@ export async function redactMessages(
     }
   }
 
-  if (lastError) {
-    throw new Error(
-      `redactMessages: failed to atomically rewrite ${sessionFile} after 3 attempts`,
-      {
-        cause: lastError,
-      },
-    );
-  }
+  throw new Error(`redactMessages: failed to atomically rewrite ${sessionFile} after 3 attempts`, {
+    cause: lastError,
+  });
+}
 
+async function appendRedactionAudit(params: {
+  sessionFile: string;
+  audit: RedactMessageAuditInput;
+  removedLines: string[];
+}): Promise<void> {
   try {
+    const contentHash = createHash("sha256").update(params.removedLines.join("\n")).digest("hex");
     const auditEntry: RedactionAuditEntry = {
-      ts: audit.timestamp,
-      hookPoint: audit.hookPoint,
-      pluginId: audit.pluginId,
-      reason: audit.reason,
-      category: audit.category,
+      ts: params.audit.timestamp,
+      hookPoint: params.audit.hookPoint,
+      pluginId: params.audit.pluginId,
+      reason: params.audit.reason,
+      category: params.audit.category,
       contentHash: `sha256:${contentHash}`,
-      messagesRemoved: indicesToRemove.size,
+      messagesRemoved: params.removedLines.length,
     };
 
-    const auditFile = join(dirname(sessionFile), "redaction-log.jsonl");
+    const auditFile = join(dirname(params.sessionFile), "redaction-log.jsonl");
     await mkdir(dirname(auditFile), { recursive: true });
-    await appendFile(auditFile, JSON.stringify(auditEntry) + "\n", "utf-8");
+    await appendFile(auditFile, `${JSON.stringify(auditEntry)}\n`, "utf-8");
   } catch {
     // Audit is best-effort. Redaction already succeeded.
   }
+}
 
-  return indicesToRemove.size;
+async function redactParsedEntries(params: {
+  sessionFile: string;
+  entries: TranscriptEntry[];
+  filter: RedactMessageFilter;
+  audit: RedactMessageAuditInput;
+}): Promise<number> {
+  const { keptLines, removedLines } = splitRedactedEntries(params.entries, params.filter);
+  if (removedLines.length === 0) {
+    return 0;
+  }
+
+  await rewriteTranscriptFile(params.sessionFile, keptLines);
+  await appendRedactionAudit({
+    sessionFile: params.sessionFile,
+    audit: params.audit,
+    removedLines,
+  });
+  return removedLines.length;
+}
+
+async function readTranscriptEntries(sessionFile: string): Promise<TranscriptEntry[] | null> {
+  try {
+    return parseTranscriptEntries(await readFile(sessionFile, "utf-8"));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return null;
+    }
+    throw err;
+  }
+}
+
+export async function redactMessages(
+  sessionFile: string,
+  filter: RedactMessageFilter,
+  audit: RedactMessageAuditInput,
+): Promise<number> {
+  const entries = await readTranscriptEntries(sessionFile);
+  if (!entries) {
+    return 0;
+  }
+  return redactParsedEntries({ sessionFile, entries, filter, audit });
 }
 
 export async function redactDuplicateUserMessage(
   sessionFile: string,
   promptText: string,
 ): Promise<number> {
-  let rawContent: string;
-  try {
-    rawContent = await readFile(sessionFile, "utf-8");
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-      return 0;
-    }
-    throw err;
+  if (!promptText) {
+    return 0;
   }
 
-  const lines = rawContent.split("\n").filter((line) => line.trim().length > 0);
-  const entries: Array<{ raw: string; parsed: Record<string, unknown>; index: number }> = [];
-  for (let i = 0; i < lines.length; i++) {
-    try {
-      entries.push({
-        raw: lines[i],
-        parsed: JSON.parse(lines[i]) as Record<string, unknown>,
-        index: i,
-      });
-    } catch {
-      entries.push({ raw: lines[i], parsed: {}, index: i });
-    }
+  const entries = await readTranscriptEntries(sessionFile);
+  if (!entries) {
+    return 0;
   }
 
-  const matchingUserIndices: number[] = [];
-  for (const entry of entries) {
-    const nestedMessage =
-      entry.parsed["message"] && typeof entry.parsed["message"] === "object"
-        ? (entry.parsed["message"] as Record<string, unknown>)
-        : undefined;
-    const role =
-      typeof nestedMessage?.["role"] === "string"
-        ? nestedMessage["role"]
-        : typeof entry.parsed.role === "string"
-          ? entry.parsed.role
-          : undefined;
-    if (role !== "user") {
-      continue;
-    }
-    const text = extractMessageText(nestedMessage ?? entry.parsed);
-    if (!text || !promptText) {
-      continue;
-    }
-    if (text === promptText || text.includes(promptText) || promptText.includes(text)) {
-      matchingUserIndices.push(entry.index);
-    }
-  }
+  const matchingUserIndices = entries
+    .filter(
+      (entry) =>
+        entry.role === "user" &&
+        entry.text &&
+        (entry.text === promptText ||
+          entry.text.includes(promptText) ||
+          promptText.includes(entry.text)),
+    )
+    .map((entry) => entry.index);
 
   if (matchingUserIndices.length < 2) {
     return 0;
   }
 
-  const latestDuplicateIndex = matchingUserIndices[matchingUserIndices.length - 1];
-  return redactMessages(
+  return redactParsedEntries({
     sessionFile,
-    { indices: [latestDuplicateIndex] },
-    {
+    entries,
+    filter: { indices: [matchingUserIndices[matchingUserIndices.length - 1]] },
+    audit: {
       reason: "Removed duplicate user prompt created by llm_message_end retry",
       hookPoint: "llm_message_end:retry:user_dedupe",
       pluginId: "core",
       timestamp: Date.now(),
       category: "retry_dedupe",
     },
-  );
+  });
 }
